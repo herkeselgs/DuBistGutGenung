@@ -11,6 +11,10 @@ assets/du_bist_gut_genung.mp3
 assets/du_bist_gut_genung.ogg
 assets/du_bist_gut_genung.wav
 
+# MediaPipe Tasks model bundles — auto-downloaded on first run.
+models/*.task
+models/*.part
+
 # OS / editor
 .DS_Store
 .idea/

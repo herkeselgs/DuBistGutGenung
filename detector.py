@@ -6,20 +6,25 @@ phone in your lap/hand for a sustained stretch, and (2) make a repetitive vertic
 
 Signals
 -------
-* Head-down posture (primary) via MediaPipe FaceMesh. We measure the vertical
-  distance between the eye line and the chin, normalized by face width. When you
-  tilt your head down this ratio shrinks (the face foreshortens). We calibrate a
-  neutral baseline while you sit upright, then flag "looking down" when the ratio
-  drops meaningfully below it. This is calibration-relative, so it needs no magic
-  absolute angles and is robust to how far you sit from the camera.
+* Head-down posture (primary) via the MediaPipe **FaceLandmarker** task. We measure
+  the vertical distance between the eye line and the chin, normalized by face width.
+  When you tilt your head down this ratio shrinks (the face foreshortens). We
+  calibrate a neutral baseline while you sit upright, then flag "looking down" when
+  the ratio drops meaningfully below it. Being calibration-relative, it needs no
+  magic absolute angles and is robust to how far you sit from the camera.
 
-* Scroll flicks (secondary/booster) via MediaPipe Hands. We track the index
-  fingertip's vertical motion and count direction reversals with enough amplitude.
-  A high flick rate is a strong "scrolling" tell and makes the detector trip faster.
+* Scroll flicks (secondary/booster) via the MediaPipe **HandLandmarker** task. We
+  track the index fingertip's vertical motion and count direction reversals with
+  enough amplitude. A high flick rate is a strong "scrolling" tell and makes the
+  detector trip faster.
 
 These feed a decaying "doom score" that builds while you're heads-down (faster if
 you're also flick-scrolling) and recovers when you look back up. Cross the trigger
 threshold and `doom_detected` fires once, with a cooldown so it doesn't nag.
+
+Note: MediaPipe 0.10.x removed the old `mp.solutions` API; this uses the current
+Tasks API (`mediapipe.tasks.python.vision`), which needs the `.task` model files
+downloaded by ``models.ensure_models`` (see main.py).
 """
 
 from __future__ import annotations
@@ -27,25 +32,30 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Deque, Optional, Tuple
 
 import numpy as np
 
 try:
     import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision as mp_vision
 except ImportError as exc:  # pragma: no cover - dependency guard
     raise ImportError(
-        "mediapipe is required. Install deps with `pip install -r requirements.txt`."
+        "mediapipe>=0.10 is required. Install deps with `pip install -r requirements.txt`."
     ) from exc
 
 
-# FaceMesh landmark indices we rely on.
-_NOSE_TIP = 1
+# FaceLandmarker / HandLandmarker use the canonical MediaPipe landmark topology,
+# so these indices match the old FaceMesh/Hands ones.
 _CHIN = 152
 _RIGHT_EYE_OUTER = 33   # subject's right eye, appears on the left of a mirrored frame
 _LEFT_EYE_OUTER = 263   # subject's left eye
-_INDEX_FINGERTIP = 8    # MediaPipe Hands landmark
+_INDEX_FINGERTIP = 8    # HandLandmarker landmark
+
+_DEFAULT_FACE_MODEL = "models/face_landmarker.task"
+_DEFAULT_HAND_MODEL = "models/hand_landmarker.task"
 
 
 @dataclass
@@ -86,22 +96,31 @@ class DoomScrollDetector:
     :class:`DetectionState`. Watch ``state.doom_detected`` for the rising edge.
     """
 
-    def __init__(self, config: Optional[DetectorConfig] = None, use_hands: bool = True):
+    def __init__(
+        self,
+        config: Optional[DetectorConfig] = None,
+        use_hands: bool = True,
+        face_model_path: str = _DEFAULT_FACE_MODEL,
+        hand_model_path: str = _DEFAULT_HAND_MODEL,
+    ):
         self.cfg = config or DetectorConfig()
         self.use_hands = use_hands
 
-        self._face_mesh = mp.solutions.face_mesh.FaceMesh(
-            max_num_faces=1,
-            refine_landmarks=False,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
+        self._face_landmarker = mp_vision.FaceLandmarker.create_from_options(
+            mp_vision.FaceLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=face_model_path),
+                running_mode=mp_vision.RunningMode.VIDEO,
+                num_faces=1,
+            )
         )
-        self._hands = None
+        self._hand_landmarker = None
         if use_hands:
-            self._hands = mp.solutions.hands.Hands(
-                max_num_hands=1,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5,
+            self._hand_landmarker = mp_vision.HandLandmarker.create_from_options(
+                mp_vision.HandLandmarkerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_path=hand_model_path),
+                    running_mode=mp_vision.RunningMode.VIDEO,
+                    num_hands=1,
+                )
             )
 
         # Calibration state.
@@ -121,6 +140,9 @@ class DoomScrollDetector:
         self._cooldown_until: float = 0.0
         self._last_time: Optional[float] = None
 
+        # detect_for_video needs strictly-increasing timestamps (ms).
+        self._last_ts_ms: int = -1
+
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
@@ -136,16 +158,20 @@ class DoomScrollDetector:
         self._last_time = now
 
         h, w = frame_bgr.shape[:2]
-        rgb = _bgr_to_rgb(frame_bgr)
+        mp_image = mp.Image(
+            image_format=mp.ImageFormat.SRGB,
+            data=np.ascontiguousarray(frame_bgr[:, :, ::-1]),  # BGR -> RGB
+        )
+        ts_ms = self._next_ts_ms(now)
 
         state = DetectionState()
 
-        # --- Head pose from FaceMesh --------------------------------------
-        face_result = self._face_mesh.process(rgb)
+        # --- Head pose from FaceLandmarker --------------------------------
+        face_result = self._face_landmarker.detect_for_video(mp_image, ts_ms)
         ratio: Optional[float] = None
-        if face_result.multi_face_landmarks:
+        if face_result.face_landmarks:
             state.face_present = True
-            lm = face_result.multi_face_landmarks[0].landmark
+            lm = face_result.face_landmarks[0]
             ratio = _vertical_face_ratio(lm, w, h)
 
         # --- Calibration ---------------------------------------------------
@@ -160,7 +186,6 @@ class DoomScrollDetector:
                 if elapsed >= self.cfg.calibration_seconds and self._calib_samples:
                     self._baseline_ratio = float(np.median(self._calib_samples))
             # While calibrating we don't accumulate a doom score.
-            self._publish(state)
             return state
 
         # --- Looking-down decision ----------------------------------------
@@ -170,18 +195,20 @@ class DoomScrollDetector:
             state.looking_down = drop >= self.cfg.down_drop_fraction
 
         # --- Scroll-flick detection (optional booster) --------------------
-        state.scroll_rate = self._update_scroll(rgb, now)
+        state.scroll_rate = self._update_scroll(mp_image, ts_ms, now)
 
         # --- Doom score integration ---------------------------------------
         self._update_score(state, dt, now)
 
-        self._publish(state)
         return state
 
     def close(self) -> None:
-        self._face_mesh.close()
-        if self._hands is not None:
-            self._hands.close()
+        if self._face_landmarker is not None:
+            self._face_landmarker.close()
+            self._face_landmarker = None
+        if self._hand_landmarker is not None:
+            self._hand_landmarker.close()
+            self._hand_landmarker = None
 
     def __enter__(self) -> "DoomScrollDetector":
         return self
@@ -192,12 +219,19 @@ class DoomScrollDetector:
     # ------------------------------------------------------------------ #
     # Internals
     # ------------------------------------------------------------------ #
-    def _update_scroll(self, rgb: np.ndarray, now: float) -> float:
-        if self._hands is None:
+    def _next_ts_ms(self, now: float) -> int:
+        ts = int(now * 1000)
+        if ts <= self._last_ts_ms:
+            ts = self._last_ts_ms + 1
+        self._last_ts_ms = ts
+        return ts
+
+    def _update_scroll(self, mp_image, ts_ms: int, now: float) -> float:
+        if self._hand_landmarker is None:
             return 0.0
-        result = self._hands.process(rgb)
-        if result.multi_hand_landmarks:
-            y = result.multi_hand_landmarks[0].landmark[_INDEX_FINGERTIP].y
+        result = self._hand_landmarker.detect_for_video(mp_image, ts_ms)
+        if result.hand_landmarks:
+            y = result.hand_landmarks[0][_INDEX_FINGERTIP].y
             self._register_finger_y(y, now)
 
         # Expire old flicks and compute rate.
@@ -259,10 +293,6 @@ class DoomScrollDetector:
         state.doom_fraction = min(1.0, self._score / cfg.trigger_seconds)
         state.alert_active = self._alert_active
 
-    def _publish(self, state: DetectionState) -> None:
-        # Nothing extra right now; hook for future logging/telemetry.
-        pass
-
 
 # ---------------------------------------------------------------------- #
 # Geometry helpers
@@ -271,7 +301,8 @@ def _vertical_face_ratio(landmarks, w: int, h: int) -> float:
     """Eye-line-to-chin vertical distance normalized by face width.
 
     Shrinks as the head tilts down (the face foreshortens), so a drop below the
-    calibrated neutral value indicates the user is looking down.
+    calibrated neutral value indicates the user is looking down. ``landmarks`` is a
+    sequence of objects with normalized ``.x``/``.y`` in [0, 1].
     """
     def px(idx: int) -> Tuple[float, float]:
         p = landmarks[idx]
@@ -286,8 +317,3 @@ def _vertical_face_ratio(landmarks, w: int, h: int) -> float:
     if face_width < 1e-6:
         return 0.0
     return (chin_y - eye_center_y) / face_width
-
-
-def _bgr_to_rgb(frame_bgr: np.ndarray) -> np.ndarray:
-    # Avoid importing cv2 here so this module stays usable in headless tests.
-    return frame_bgr[:, :, ::-1]

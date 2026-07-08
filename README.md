@@ -19,10 +19,15 @@ plays. Look up and the song stops — positive reinforcement built in.
 | Piece | Tech |
 |-------|------|
 | Webcam capture & preview | OpenCV |
-| Head-down detection | MediaPipe **FaceMesh** — eye-line-to-chin distance, normalized by face width, compared to a calibrated upright baseline |
-| Scroll-flick detection | MediaPipe **Hands** — counts vertical direction reversals of the index fingertip |
+| Head-down detection | MediaPipe **FaceLandmarker** (Tasks API) — eye-line-to-chin distance, normalized by face width, compared to a calibrated upright baseline |
+| Scroll-flick detection | MediaPipe **HandLandmarker** (Tasks API) — counts vertical direction reversals of the index fingertip |
 | Doom meter + trigger | decaying score with a threshold + cooldown (`detector.py`) |
 | Audio | pygame, with per-OS command-line fallbacks (`audio.py`) |
+
+> Uses MediaPipe's current **Tasks API** (`mediapipe.tasks`); the older
+> `mp.solutions` API was removed in MediaPipe 0.10.x. The two `.task` model
+> bundles are **downloaded automatically** into `models/` on first run
+> (`models.py`) — no manual setup.
 
 The head-down check is **calibration-relative**: it samples your neutral posture for
 ~1.5 s at startup, so it doesn't depend on how far you sit from the camera. Press `c`
@@ -34,7 +39,13 @@ anytime to recalibrate.
 pip install -r requirements.txt
 ```
 
-Requires Python 3.9+ and a webcam. (MediaPipe currently supports Python 3.9–3.12.)
+Requires Python 3.9+ and a webcam. On the first run it downloads two small
+MediaPipe model files into `models/` (~11 MB total).
+
+> **macOS note:** you may see a burst of `objc[...] Class SDL... is implemented in
+> both ...` lines and a `AVCaptureDeviceTypeExternal is deprecated` warning at
+> startup. Both are harmless — OpenCV and pygame each ship their own copy of SDL2.
+> The app runs fine.
 
 ## The song
 

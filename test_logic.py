@@ -6,27 +6,37 @@ pure state machine directly without a webcam. Run: python test_logic.py
 import sys
 import types
 
-# --- Stub mediapipe so `import detector` succeeds without the real package. ---
+# --- Stub the mediapipe Tasks API so `import detector` succeeds without the real
+#     package (and without needing the .task model files or a GPU). We only drive
+#     the pure score/flick logic here, so the landmarkers can be no-ops. ---
+class _FakeLandmarker:
+    @classmethod
+    def create_from_options(cls, *a, **k): return cls()
+    def detect_for_video(self, *a, **k): return types.SimpleNamespace()
+    def close(self): pass
+
+
 fake_mp = types.ModuleType("mediapipe")
-fake_solutions = types.ModuleType("mediapipe.solutions")
+fake_mp.Image = object
+fake_mp.ImageFormat = types.SimpleNamespace(SRGB=1)
 
+fake_tasks = types.ModuleType("mediapipe.tasks")
+fake_python = types.ModuleType("mediapipe.tasks.python")
+fake_python.BaseOptions = lambda **k: types.SimpleNamespace(**k)
+fake_vision = types.ModuleType("mediapipe.tasks.python.vision")
+fake_vision.FaceLandmarker = _FakeLandmarker
+fake_vision.HandLandmarker = _FakeLandmarker
+fake_vision.FaceLandmarkerOptions = lambda **k: types.SimpleNamespace(**k)
+fake_vision.HandLandmarkerOptions = lambda **k: types.SimpleNamespace(**k)
+fake_vision.RunningMode = types.SimpleNamespace(VIDEO=2)
 
-class _FakeFaceMesh:
-    def __init__(self, **kw): pass
-    def process(self, img): return types.SimpleNamespace(multi_face_landmarks=None)
-    def close(self): pass
-
-
-class _FakeHands:
-    def __init__(self, **kw): pass
-    def process(self, img): return types.SimpleNamespace(multi_hand_landmarks=None)
-    def close(self): pass
-
-
-fake_solutions.face_mesh = types.SimpleNamespace(FaceMesh=_FakeFaceMesh)
-fake_solutions.hands = types.SimpleNamespace(Hands=_FakeHands)
-fake_mp.solutions = fake_solutions
+fake_python.vision = fake_vision
+fake_tasks.python = fake_python
+fake_mp.tasks = fake_tasks
 sys.modules["mediapipe"] = fake_mp
+sys.modules["mediapipe.tasks"] = fake_tasks
+sys.modules["mediapipe.tasks.python"] = fake_python
+sys.modules["mediapipe.tasks.python.vision"] = fake_vision
 
 from detector import DetectorConfig, DoomScrollDetector, DetectionState  # noqa: E402
 
@@ -98,7 +108,6 @@ check("cooldown armed", det._cooldown_until > t - 0.001)
 
 print("Test 5: scroll-flick counter counts real reversals, ignores jitter")
 det, _ = make_detector()
-det._hands = _FakeHands()
 now = 0.0
 # 5 clean oscillations (amplitude 0.10 >> flick_amplitude 0.025).
 for i in range(5):
@@ -106,7 +115,7 @@ for i in range(5):
     now += 0.1; det._register_finger_y(0.60, now)
 big = len(det._flick_times)
 # Tiny jitter well under the amplitude gate shouldn't add flicks.
-det2, _ = make_detector(); det2._hands = _FakeHands()
+det2, _ = make_detector()
 n2 = 0.0
 for i in range(10):
     n2 += 0.1; det2._register_finger_y(0.50, n2)

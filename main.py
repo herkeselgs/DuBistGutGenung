@@ -71,6 +71,14 @@ def main() -> int:
 
     from detector import DetectorConfig, DoomScrollDetector
     from audio import AudioPlayer
+    from models import ensure_models
+
+    # Download the MediaPipe Tasks model bundles on first run.
+    try:
+        face_model, hand_model = ensure_models(need_hands=not args.no_hands)
+    except Exception as exc:
+        print(f"Could not obtain MediaPipe models: {exc}", file=sys.stderr)
+        return 1
 
     song_path = args.song or ensure_song()
     try:
@@ -93,7 +101,12 @@ def main() -> int:
     muted = False
     print("Watching for doom scrolling. Sit upright for a moment to calibrate. Press 'q' to quit.")
 
-    with DoomScrollDetector(cfg, use_hands=not args.no_hands) as detector:
+    with DoomScrollDetector(
+        cfg,
+        use_hands=not args.no_hands,
+        face_model_path=face_model,
+        hand_model_path=hand_model or "models/hand_landmarker.task",
+    ) as detector:
         while True:
             ok, frame = cap.read()
             if not ok:
