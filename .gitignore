@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# The song file(s) — supply your own; not tracked in git.
+assets/du_bist_gut_genung.mp3
+assets/du_bist_gut_genung.ogg
+assets/du_bist_gut_genung.wav
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
